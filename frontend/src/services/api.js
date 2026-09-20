@@ -28,7 +28,7 @@ api.interceptors.response.use(
       if (refreshToken) {
         try {
           const res = await axios.post(
-            `${import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'}/api/auth/refresh-token/`,
+            `${import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'}/api/v1/auth/refresh-token/`,
             { refresh_token: refreshToken }
           );
           if (res.data?.success && res.data?.data) {
