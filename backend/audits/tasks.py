@@ -154,7 +154,7 @@ def _execute_seo_audit(self, audit_id):
 
     MAX_DEPTH = 5  
     try:
-        MAX_PAGES = 500
+        MAX_PAGES = 100
         CONCURRENT_REQUESTS = min(15, MAX_PAGES)
         while urls_to_visit and len(visited_urls) < MAX_PAGES:
             batch = []
@@ -302,12 +302,22 @@ def run_seo_audit(self, audit_id):
         raise e
 
         
-@shared_task(rate_limit="1/s")
-def core_web_vitals_analysis(page_id):
-    page=CrawledPage.objects.get(id=page_id)
-    current_url=page.url
-    core_web_vitals=fetch_core_web_vitals(current_url)
-    core_web_vitals_performance_score=performance_analysis(
+@shared_task(bind=True, rate_limit="1/s", max_retries=3)
+def core_web_vitals_analysis(self, page_id):
+    try:
+        page = CrawledPage.objects.get(id=page_id)
+    except CrawledPage.DoesNotExist:
+        return None
+    current_url = page.url
+    core_web_vitals = fetch_core_web_vitals(current_url)
+
+    # If PageSpeed query failed (e.g. rate limit 429 or timeout) and retries remain, retry with backoff
+    if not core_web_vitals.get("success", False) and self.request.retries < self.max_retries:
+        countdown = 6 * (2 ** self.request.retries)  # 6s, 12s, 24s
+        print(f"Retrying Core Web Vitals query for {current_url} in {countdown}s (Attempt {self.request.retries + 1}/{self.max_retries})...")
+        raise self.retry(countdown=countdown)
+
+    core_web_vitals_performance_score = performance_analysis(
         core_web_vitals["lcp"],
         core_web_vitals["fid"],
         core_web_vitals["cls"],
@@ -376,6 +386,14 @@ def core_web_vitals_analysis(page_id):
 
 
 def process_page(current_url, audit_website):
+    # Django does NOT manage database connections for raw threads — only for
+    # its own request/response cycle.  Inside a ThreadPoolExecutor thread the
+    # connection opened by one batch can go stale before the next batch reuses
+    # the same thread, causing OperationalError ("server closed the connection
+    # unexpectedly").  Calling close_old_connections() at the boundaries lets
+    # Django drop dead connections and open fresh ones as needed.
+    from django.db import close_old_connections
+    close_old_connections()
     try:
         print(f"Crawling: {current_url}")
         (status_code, html_text, load_time, redirect_chainlength, has_valid_SSL,
@@ -452,6 +470,8 @@ def process_page(current_url, audit_website):
         print(f"Failed to process {current_url}: {e}")
         traceback.print_exc()
         return []  # no internal links discovered from a page we couldn't process
+    finally:
+        close_old_connections()
 
 def send_progress(audit_id, data):
     channel_layer = get_channel_layer()
@@ -612,4 +632,18 @@ def analyze_external_link_quality(audit):
             audit=audit, issue_type="NOTICE",
             description=f"{insecure_count} external link(s) ({pct}%) point to non-HTTPS URLs"
         )
+
+
+@shared_task
+def retry_failed_core_web_vitals(audit_id):
+    """
+    Finds crawled pages for an audit that failed Core Web Vitals checks
+    (where largest_contentful_paint is 0.0) and queues them for re-analysis.
+    """
+    pages = CrawledPage.objects.filter(audit_id=audit_id, largest_contentful_paint=0.0)
+    queued_count = 0
+    for page in pages:
+        core_web_vitals_analysis.delay(page.id)
+        queued_count += 1
+    return f"Queued {queued_count} failed CWV page queries for retry in audit {audit_id}"
 

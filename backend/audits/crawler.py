@@ -172,20 +172,34 @@ def detect_redirect_loop(response):
     return False
 
 
-def fetch_url(url):
+def fetch_url(url, max_retries=2):
     start_time = time.perf_counter()
+    session = requests.Session()
+    session.max_redirects = MAX_REDIRECTS
 
-    try:
-        session = requests.Session()
-        session.max_redirects = MAX_REDIRECTS
-        response = session.get(url, verify=False, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-    except requests.exceptions.TooManyRedirects:
+    response = None
+    for attempt in range(max_retries + 1):
+        try:
+            response = session.get(url, verify=False, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+            break
+        except requests.exceptions.TooManyRedirects:
+            end_time = time.perf_counter()
+            print(f"Redirect loop detected on {url}")
+            return 0, "", end_time - start_time, MAX_REDIRECTS + 1, False, False, False, False, True, False
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            if attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            end_time = time.perf_counter()
+            print(f"Failed to fetch {url} after {max_retries} retries: {e}")
+            return 0, "", end_time - start_time, 0, False, False, False, False, False, False
+        except requests.exceptions.RequestException as e:
+            end_time = time.perf_counter()
+            print(f"Failed to fetch {url}: {e}")
+            return 0, "", end_time - start_time, 0, False, False, False, False, False, False
+
+    if response is None:
         end_time = time.perf_counter()
-        print(f"Redirect loop detected on {url}")
-        return 0, "", end_time - start_time, MAX_REDIRECTS + 1, False, False, False, False, True, False
-    except requests.exceptions.RequestException as e:
-        end_time = time.perf_counter()
-        print(f"Failed to fetch {url}: {e}")
         return 0, "", end_time - start_time, 0, False, False, False, False, False, False
 
     end_time = time.perf_counter()
@@ -217,12 +231,13 @@ def parse_html(html_txt,base_url,key_word):
     for tag in soup(["script", "style"]):
         tag.decompose()
 
-    if soup.find("title")==None:
-        title= "No title found"
+    if soup.find("title") is None or not soup.title.text:
+        title = "No title found"
     else:
-        title=soup.title.text
+        title = soup.title.text.strip()[:255]
     
-    h1=soup.find("h1").text if soup.find('h1') else "No h1 tags found"
+    h1_tag = soup.find('h1')
+    h1 = h1_tag.text.strip()[:255] if h1_tag and h1_tag.text else "No h1 tags found"
     h2=len(soup.find_all("h2")) if soup.find("h2") else 0
     h3=len(soup.find_all("h3")) if soup.find("h3") else 0
  
@@ -319,8 +334,8 @@ def parse_html(html_txt,base_url,key_word):
                 continue
 
             is_internal = is_same_site(base_url, full_link)
-            anchor_text = anchor_tag.text.strip() if anchor_tag.text else ""
-            rel = " ".join(anchor_tag.get("rel", [])) if anchor_tag.get("rel") else ""
+            anchor_text = anchor_tag.text.strip()[:2000] if anchor_tag.text else ""
+            rel = (" ".join(anchor_tag.get("rel", [])) if anchor_tag.get("rel") else "")[:255]
 
             if is_internal:
                 internal_links.append(full_link)
@@ -343,6 +358,8 @@ def parse_html(html_txt,base_url,key_word):
                     if 300<=status_code<400:
                         redirects = True
                         redirect_target = resp.headers.get("Location")
+                        if redirect_target:
+                            redirect_target = redirect_target[:2048]
                 except:
                     is_broken = True
                     broken_links.append(full_link)
@@ -501,57 +518,114 @@ def check_technical_files(base_url):
 
 
 def fetch_core_web_vitals(url):
-    api_url=f"https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url={url}&strategy=mobile&category=performance&category=accessibility&category=seo"
-    api_key=os.environ.get("PAGESPEED_API_KEY")
+    default_result = {
+        "lcp": 0.00,
+        "cls": 0.000,
+        "fcp": 0.00,
+        "ttfb": 0.00,
+        "fid": 0.00,
+        "mobile_font_readability": False,
+        "mobile_tap_targets": False,
+        "success": False,
+    }
+
+    endpoint = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed"
+    params = [
+        ("url", url),
+        ("strategy", "mobile"),
+        ("category", "performance"),
+        ("category", "accessibility"),
+        ("category", "seo"),
+    ]
+    api_key = os.environ.get("PAGESPEED_API_KEY")
     if api_key:
-        api_url+=f"&key={api_key}"
+        params.append(("key", api_key))
 
     headers = {"User-Agent": "AthenuraSEOAuditor/1.0"}
 
-    try:
-        response = requests.get(api_url, timeout=60)
-        data = response.json()
-        
-        # 1. Safely drill down to the "audits" folder. If anything is missing, return an empty dict {}
-        audits = data.get("lighthouseResult", {}).get("audits", {})
-        print(f"DEBUG: font-size audit = {audits.get('font-size')}")
-        print(f"DEBUG: tap-targets audit = {audits.get('tap-targets')}")
-        
-        # 2. Safely grab the LCP numericValue. If it's missing, default to 0!
-        lcp_raw = audits.get("largest-contentful-paint", {}).get("numericValue", 0)
-        cls_raw = audits.get("cumulative-layout-shift", {}).get("numericValue", 0)
-        fcp_raw = audits.get("first-contentful-paint", {}).get("numericValue", 0)
-        ttfb_raw = audits.get("server-response-time",{}).get("numericValue",0)
-        fid_raw = audits.get("total-blocking-time",{}).get("numericValue",0)
+    max_retries = 3
+    for attempt in range(max_retries + 1):
+        try:
+            response = requests.get(endpoint, params=params, headers=headers, timeout=60)
 
-        #Mobile SEO analysis
-        font_score = audits.get("font-size",{}).get("score",0) or 0
-        tap_score = audits.get("tap-targets",{}).get("score",0) or 0
+            # Handle 429 Rate Limit / Quota Exceeded with exponential backoff
+            if response.status_code == 429:
+                if attempt < max_retries:
+                    wait_time = (2 ** attempt) * 3  # 3s, 6s, 12s
+                    print(f"PageSpeed API rate limited (429) for {url}. Retrying in {wait_time}s (Attempt {attempt + 1}/{max_retries})...")
+                    time.sleep(wait_time)
+                    continue
+                else:
+                    print(f"PageSpeed API rate limit reached (HTTP 429) for {url} after {max_retries} retries. Using fallback metrics.")
+                    return default_result
 
-        return {
-            "lcp": round(lcp_raw / 1000, 2), # Convert ms to s, and round to 2 decimals
-            "cls": round(cls_raw, 3),        # CLS doesn't need conversion, just rounding
-            "fcp": round(fcp_raw / 1000, 2),
-            "ttfb": round(ttfb_raw,3),
-            "fid":round(fid_raw,3),
-            "mobile_font_readability":font_score>=0.9,
-            "mobile_tap_targets":tap_score>=0.9,
+            # Handle 5xx server/gateway errors with retry
+            if response.status_code in (500, 502, 503, 504):
+                if attempt < max_retries:
+                    wait_time = (2 ** attempt) * 2
+                    print(f"PageSpeed API server error ({response.status_code}) for {url}. Retrying in {wait_time}s...")
+                    time.sleep(wait_time)
+                    continue
+                else:
+                    print(f"PageSpeed API returned HTTP {response.status_code} for {url}. Using fallback metrics.")
+                    return default_result
 
-        }
+            if response.status_code != 200:
+                print(f"PageSpeed API returned HTTP {response.status_code} for {url}. Using fallback metrics.")
+                return default_result
 
-    except Exception as e:
-        print("Couldnt fetch core vitals with error",e)
-        traceback.print_exc()
-        return {
-            "lcp":0.00,
-            "cls":0.000,
-            "fcp":0.00,
-            "ttfb":0.00,
-            "fid":0.00,
-            "mobile_font_readability":False,
-            "mobile_tap_targets":False,
-            
-        }
+            # Guard against empty response bodies
+            if not response.text or not response.text.strip():
+                if attempt < max_retries:
+                    time.sleep(2)
+                    continue
+                print(f"PageSpeed API returned an empty response for {url}. Using fallback metrics.")
+                return default_result
+
+            try:
+                data = response.json()
+            except (ValueError, requests.exceptions.JSONDecodeError):
+                if attempt < max_retries:
+                    time.sleep(2)
+                    continue
+                print(f"PageSpeed API returned non-JSON content for {url}. Using fallback metrics.")
+                return default_result
+
+            audits = data.get("lighthouseResult", {}).get("audits", {})
+
+            lcp_raw = audits.get("largest-contentful-paint", {}).get("numericValue", 0) or 0
+            cls_raw = audits.get("cumulative-layout-shift", {}).get("numericValue", 0) or 0
+            fcp_raw = audits.get("first-contentful-paint", {}).get("numericValue", 0) or 0
+            ttfb_raw = audits.get("server-response-time", {}).get("numericValue", 0) or 0
+            fid_raw = audits.get("total-blocking-time", {}).get("numericValue", 0) or 0
+
+            font_score = audits.get("font-size", {}).get("score", 0) or 0
+            tap_score = audits.get("tap-targets", {}).get("score", 0) or 0
+
+            return {
+                "lcp": round(lcp_raw / 1000, 2),
+                "cls": round(cls_raw, 3),
+                "fcp": round(fcp_raw / 1000, 2),
+                "ttfb": round(ttfb_raw, 3),
+                "fid": round(fid_raw, 3),
+                "mobile_font_readability": font_score >= 0.9,
+                "mobile_tap_targets": tap_score >= 0.9,
+                "success": True,
+            }
+
+        except (requests.exceptions.Timeout, requests.exceptions.RequestException) as e:
+            if attempt < max_retries:
+                wait_time = (2 ** attempt) * 2
+                print(f"PageSpeed request error ({type(e).__name__}) for {url}. Retrying in {wait_time}s...")
+                time.sleep(wait_time)
+                continue
+            print(f"PageSpeed request failed for {url} after {max_retries} retries ({type(e).__name__}). Using fallback metrics.")
+            return default_result
+        except Exception as e:
+            print(f"Error processing PageSpeed data for {url}: {e}")
+            return default_result
+
+    return default_result
     
 
 def get_robots_parser(base_url):
@@ -562,7 +636,19 @@ def get_robots_parser(base_url):
     rp = RobotFileParser()
     rp.set_url(robots_url)
     try:
-        rp.read()
+        # Fetch with the crawler's own User-Agent via requests instead of
+        # urllib.request.urlopen().  The stdlib reader sends Python's default
+        # UA, which Cloudflare and similar WAFs reject with 403.  A 403
+        # makes RobotFileParser set disallow_all=True, silently blocking
+        # every URL from being queued after the seed page.
+        response = requests.get(robots_url, timeout=10, headers=HEADERS, verify=False)
+        if response.status_code == 200:
+            rp.parse(response.text.splitlines())
+            rp.modified()  # sets last_checked so can_fetch() doesn't short-circuit
+        elif response.status_code in (401, 403):
+            rp.disallow_all = True
+        elif 400 <= response.status_code < 500:
+            rp.allow_all = True
     except Exception:
         pass  # if robots.txt can't be read, rp.can_fetch will just allow everything by default
     return rp

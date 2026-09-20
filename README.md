@@ -55,7 +55,7 @@ Create a Python virtual environment and install the required dependencies:
 python -m venv venv
 
 # Activate virtual environment (Windows)
-.\venv\Scripts\activate
+.venv\Scripts\activate
 
 # Activate virtual environment (macOS/Linux)
 # source venv/bin/activate
@@ -88,10 +88,16 @@ python manage.py runserver
 Ensure your **Redis Server** is running locally (usually on `localhost:6379`), then open a **separate terminal**, navigate to the `backend` folder, activate the virtual environment, and start the Celery worker (use `--pool=solo` on Windows):
 ```bash
 # Activate virtual environment (Windows)
-.\venv\Scripts\activate
+.venv\Scripts\activate
 
 # Start Celery
-celery -A config worker --loglevel=info --pool=eventlet --concurrency=50
+#NOTE: We are using WSL as celery eventlet(running tasks concurrently is only supported by linux support for windows has stopped)
+#WSL Terminal 1: 
+python -m celery -A config worker --loglevel=info --pool=eventlet --concurrency=10 -n worker1
+
+#WSL Terminal 2: 
+python -m celery -A config worker --loglevel=info --pool=eventlet --concurrency=10 -n worker2
+
 ```
 
 ---
