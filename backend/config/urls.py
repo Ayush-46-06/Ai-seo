@@ -11,6 +11,7 @@ from payments.admin_views import (
 from django.http import JsonResponse
 
 from reports.admin_views import AdminReportDataView, AdminReportExportView
+from system.views import health_check
 
 # Dedicated Unified Admin URL Router (/api/v1/admin/...)
 admin_urlpatterns = [
@@ -33,6 +34,9 @@ admin_urlpatterns = [
 
 urlpatterns = [
     path('', lambda request: JsonResponse({'status': 'ok'}), name='health-check'),
+    path('api/health/', health_check, name='api-health-check'),
+    path('api/health', health_check, name='api-health-check-no-slash'),
+    path('health/', health_check, name='health-check-alias'),
     # Top-Level Direct Export and Data Routers (Absolute Resolution Guarantee)
     path("api/v1/admin/reports/export/", AdminReportExportView.as_view(), name='top-admin-reports-export'),
     path("api/v1/admin/reports/data/", AdminReportDataView.as_view(), name='top-admin-reports-data'),
